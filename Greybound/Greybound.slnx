@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Greybound.vcxproj" Id="d070c8cb-091b-4599-899f-44336cd337f3" />
+</Solution>

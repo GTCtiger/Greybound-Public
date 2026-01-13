@@ -1,0 +1,418 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Output images
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D outImage;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D gbufImage;
+
+// Brickmap data
+layout(std430, set = 0, binding = 1) readonly buffer BrickPtrBuf { uint brickPtrs[]; };
+layout(std430, set = 0, binding = 6) readonly buffer BrickDataBuf { uint brickData[]; };
+
+// Hierarchical occupancy buffers
+layout(std430, set = 0, binding = 7) readonly buffer BrickOccBuf { uvec2 brickOcc[]; };
+layout(std430, set = 0, binding = 8) readonly buffer SuperCellBuf { uint superCellMasks[]; };
+
+// 3D Perlin noise texture
+layout(set = 0, binding = 9) uniform sampler3D perlinTex;
+
+layout(std140, set = 0, binding = 2) uniform UBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec3 camPos; float _pad0;
+    ivec4 chunkParams;   // x=chunkCount, y=chunkSize, z=maxCellSteps, w=brickSize
+    vec4  traceParams;   // x=maxDistance, y=time, z=ssaoStrength, w=shadowDist (repurposed)
+    ivec4 hashParams;    // x=hashSizePow2, y=maxProbes, z=qualityLevel (0=low,1=med,2=high)
+    vec3 lightDir; float _pad1;
+    vec3 lightInvDir; float _pad2;
+    ivec3 lightStep; int _pad3;
+    vec3 lightTDelta; float _pad4;
+} ubo;
+
+struct ChunkInfo {
+    ivec4 coord_bricksPerAxis;
+    uvec4 ptrBase_dataBase_ptrCount_dataSize;
+    uvec4 occBase_superCellBase_chunkOccLo_chunkOccHi;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer ChunksBuf { ChunkInfo chunks[]; };
+layout(std430, set = 0, binding = 4) readonly buffer ChunkHashBuf { ivec4 slots[]; };
+
+const float EPS = 1e-5;
+const uint BRICK_EMPTY = 0xFFFFFFFFu;
+const uint BRICK_SOLID_FLAG = 0x80000000u;
+
+vec3 matColor(uint m) {
+    // Precomputed color array
+    const vec3 colors[6] = vec3[6](
+        vec3(0.5),                      // 0: default gray
+        vec3(0.25, 0.75, 0.25),         // 1: grass
+        vec3(0.55, 0.40, 0.25),         // 2: dirt
+        vec3(0.55, 0.55, 0.60),         // 3: stone
+        vec3(0.95, 0.95, 1.00),         // 4: snow
+        vec3(0.35, 0.85, 0.35)          // 5: tall grass blades
+    );
+    return colors[clamp(m, 0u, 5u)];
+}
+
+
+// color variation with texture
+vec3 applyVoxelColorVariation(uint m, ivec3 voxelPos, vec3 base) {
+    const vec4 P[6] = vec4[6](
+        vec4(0.0),
+        vec4(0.06, 0.05, 0.18, 0.08),
+        vec4(0.05, 0.04, 0.15, 0.05),
+        vec4(0.04, 0.03, 0.12, 0.03),
+        vec4(0.03, 0.02, 0.08, 0.02),
+        vec4(0.08, 0.06, 0.22, 0.10)
+    );
+
+    const vec3 T[6] = vec3[6](
+        vec3(0.0),
+        vec3(-0.15, 0.30, -0.15),
+        vec3(0.3, 0.1, 0.00),
+        vec3(0.06, 0.06, 0.08),
+        vec3(0.03, 0.04, 0.05),
+        vec3(-0.10, 0.35, -0.10)
+    );
+
+    int mi = int(clamp(m, 0u, 5u));
+    vec4 p = P[mi];
+    vec3 uvw = vec3(voxelPos) * p.x;
+    vec3 n = texture(perlinTex, uvw).rgb;
+    vec3 jitter = (n - vec3(0.5)) * p.y;
+    float brightness = 1.0 + (n.r - 0.5) * 2.0 * p.z;
+    vec3 outC = base * brightness + jitter;
+    outC += (n.g - 0.5) * p.w * T[mi];
+    return clamp(outC, 0.0, 1.0);
+}
+
+int findChunkIndexHash(ivec3 cc) {
+    uint size = uint(ubo.hashParams.x);
+    if (size == 0u) return -1;
+    
+    uint mask = size - 1u;
+    uint h = uint(cc.x) * 0x9e3779b1u ^ uint(cc.y) * 0x85ebca6bu ^ uint(cc.z) * 0xc2b2ae35u;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    
+    uint idx = h & mask;
+    
+    // Low quality: 8 probes, Med: 16, High: 32
+    int maxP = ubo.hashParams.y;
+    
+    [[unroll]] for (int p = 0; p < 16; ++p) {  // Unroll hint for common case
+        if (p >= maxP) break;
+        ivec4 e = slots[idx];
+        if (e.w == -1) return -1;
+        if (e.w >= 0 && e.x == cc.x && e.y == cc.y && e.z == cc.z) return e.w;
+        idx = (idx + 1u) & mask;
+    }
+    return -1;
+}
+
+uint getBrickVoxel(uint dataBase, ivec3 p) {
+    uint byteIdx = dataBase + uint((p.z << 6) | (p.y << 3) | p.x);
+    uint word = brickData[byteIdx >> 2];
+    return (word >> ((byteIdx & 3u) << 3)) & 0xFFu;
+}
+
+uvec2 getBrickOccupancy(uint occBase, int brickIdx) {
+    return brickOcc[occBase + uint(brickIdx)];
+}
+
+bool isSubCellOccupied(uvec2 occMask, ivec3 subCell) {
+    int bitIdx = (subCell.z << 4) | (subCell.y << 2) | subCell.x;
+    uint word = (bitIdx < 32) ? occMask.x : occMask.y;
+    uint bit = uint(bitIdx & 31);
+    return (word & (1u << bit)) != 0u;
+}
+
+bool isSuperCellOccupied(uvec2 chunkOcc, ivec3 superCell) {
+    int bitIdx = (superCell.z << 4) | (superCell.y << 2) | superCell.x;
+    uint word = (bitIdx < 32) ? chunkOcc.x : chunkOcc.y;
+    uint bit = uint(bitIdx & 31);
+    return (word & (1u << bit)) != 0u;
+}
+
+struct Ray {
+    vec3 invDir;
+    ivec3 step;
+};
+
+Ray setupRay(vec3 rd) {
+    Ray r;
+    vec3 s = sign(rd);
+    s = mix(vec3(1.0), s, notEqual(s, vec3(0.0)));
+    vec3 safeD = mix(rd, EPS * s, lessThan(abs(rd), vec3(EPS)));
+    r.invDir = 1.0 / safeD;
+    r.step = ivec3(s);
+    return r;
+}
+
+int computeEntryAxis(vec3 entryLocal, vec3 cellMin, vec3 cellMax, ivec3 step) {
+    vec3 dist = mix(cellMax - entryLocal, entryLocal - cellMin, greaterThan(step, ivec3(0)));
+    return (dist.x <= dist.y && dist.x <= dist.z) ? 0 : ((dist.y <= dist.z) ? 1 : 2);
+}
+
+bool traceBrick(vec3 ro, vec3 rd, Ray ray, uint dataBase, uvec2 occMask, ivec3 brickOrigin, 
+                float tEnter, float tExit, bool anyHit, int maxIter,
+                out float tHit, out int axisHit, out uint matHit) {
+    
+    vec3 entryWorld = ro + rd * max(tEnter + EPS, 0.0);
+    vec3 entryLocal = entryWorld - vec3(brickOrigin);
+    ivec3 cell = clamp(ivec3(floor(entryLocal)), ivec3(0), ivec3(7));
+
+    int lastAxis = computeEntryAxis(entryLocal, vec3(cell), vec3(cell) + 1.0, ray.step);
+    
+    vec3 cellWorld = vec3(brickOrigin + cell);
+    vec3 boundary = cellWorld + mix(vec3(0.0), vec3(1.0), greaterThan(ray.step, ivec3(0)));
+    vec3 tMax = (boundary - ro) * ray.invDir;
+    vec3 tDelta = abs(ray.invDir);
+    
+    float tCur = max(tEnter, 0.0);
+    
+    bool useOccMask = (occMask.x | occMask.y) != 0u && 
+                      ((occMask.x & occMask.y) != 0xFFFFFFFFu);
+    
+    for (int iter = 0; iter < maxIter; ++iter) {
+        if (tCur >= tExit) break;
+        
+        // bounds check
+        if (all(greaterThanEqual(cell, ivec3(0))) && all(lessThan(cell, ivec3(8)))) {
+            // Skip via occupancy mask
+            bool skip = useOccMask && !isSubCellOccupied(occMask, cell >> 1);
+            
+            if (!skip) {
+                uint mat = getBrickVoxel(dataBase, cell);
+                if (mat != 0u) {
+                    if (anyHit) return true;
+                    tHit = tCur;
+                    axisHit = lastAxis;
+                    matHit = mat;
+                    return true;
+                }
+            }
+        }
+
+        // DDA step
+        float tNext = min(tMax.x, min(tMax.y, tMax.z));
+        bvec3 m = lessThanEqual(tMax, vec3(tNext + 1e-6));
+        cell += ivec3(m) * ray.step;
+        tMax += vec3(m) * tDelta;
+        lastAxis = m.x ? 0 : (m.z ? 2 : 1);
+        tCur = tNext;
+        
+        // Early exit if out of bounds
+        if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, ivec3(8)))) break;
+    }
+    return false;
+}
+
+bool traceChunk(vec3 ro, vec3 rd, Ray ray, ChunkInfo chunk, vec3 chunkOrigin,
+                float tEnter, float tExit, bool anyHit, int quality,
+                out float tHit, out vec3 nHit, out uint matHit) {
+    
+    int bpa = chunk.coord_bricksPerAxis.w;
+    uint ptrBase = chunk.ptrBase_dataBase_ptrCount_dataSize.x;
+    uint dataBase = chunk.ptrBase_dataBase_ptrCount_dataSize.y;
+    uint occBase = chunk.occBase_superCellBase_chunkOccLo_chunkOccHi.x;
+    uvec2 chunkOcc = uvec2(chunk.occBase_superCellBase_chunkOccLo_chunkOccHi.z,
+                           chunk.occBase_superCellBase_chunkOccLo_chunkOccHi.w);
+    
+    vec3 roLocal = ro - chunkOrigin;
+    vec3 entry = roLocal + rd * max(tEnter + EPS, 0.0);
+    
+    ivec3 brickCell = clamp(ivec3(floor(entry / 8.0)), ivec3(0), ivec3(bpa - 1));
+
+    vec3 brickMin = vec3(brickCell) * 8.0;
+    int lastAxis = computeEntryAxis(entry, brickMin, brickMin + 8.0, ray.step);
+    
+    vec3 boundary = brickMin + mix(vec3(0.0), vec3(8.0), greaterThan(ray.step, ivec3(0)));
+    vec3 tMax = (boundary - roLocal) * ray.invDir;
+    vec3 tDelta = 8.0 * abs(ray.invDir);
+    
+    float tCur = max(tEnter, 0.0);
+    
+    int maxSteps = (quality == 0) ? 24 : ((quality == 1) ? 32 : bpa * 3);
+    int brickMaxIter = (quality == 0) ? 18 : ((quality == 1) ? 24 : 24);
+    
+    for (int iter = 0; iter < maxSteps; ++iter) {
+        if (tCur >= tExit) break;
+
+        if (all(greaterThanEqual(brickCell, ivec3(0))) && all(lessThan(brickCell, ivec3(bpa)))) {
+            // Hierarchical skip check
+            ivec3 superCell = brickCell >> 1;
+            if (isSuperCellOccupied(chunkOcc, superCell)) {
+                int brickIdx = (brickCell.z * bpa + brickCell.y) * bpa + brickCell.x;
+                uint brickPtr = brickPtrs[ptrBase + uint(brickIdx)];
+
+                if (brickPtr != BRICK_EMPTY) {
+                    float tNext = min(tMax.x, min(tMax.y, tMax.z));
+                    float segEnd = min(tNext, tExit);
+
+                    if ((brickPtr & BRICK_SOLID_FLAG) != 0u) {
+                        if (anyHit) return true;
+                        tHit = tCur;
+                        matHit = brickPtr & 0x7FFFFFFFu;
+                        nHit = vec3(0.0);
+                        nHit[lastAxis] = -float(ray.step[lastAxis]);
+                        return true;
+                    } else {
+                        ivec3 brickWorldOrigin = ivec3(chunkOrigin) + brickCell * 8;
+                        uvec2 occMask = getBrickOccupancy(occBase, brickIdx);
+
+                        float th; int ah; uint mh;
+                        if (traceBrick(ro, rd, ray, dataBase + brickPtr, occMask, brickWorldOrigin,
+                                       tCur, segEnd, anyHit, brickMaxIter, th, ah, mh)) {
+                            tHit = th;
+                            nHit = vec3(0.0);
+                            nHit[ah] = -float(ray.step[ah]);
+                            matHit = mh;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // DDA step
+        float tNext = min(tMax.x, min(tMax.y, tMax.z));
+        bvec3 m = lessThanEqual(tMax, vec3(tNext + 1e-6));
+        brickCell += ivec3(m) * ray.step;
+        tMax += vec3(m) * tDelta;
+        lastAxis = m.x ? 0 : (m.z ? 2 : 1);
+        tCur = tNext;
+        
+        if (any(lessThan(brickCell, ivec3(0))) || any(greaterThanEqual(brickCell, ivec3(bpa)))) break;
+    }
+    return false;
+}
+
+bool traceWorld(vec3 ro, vec3 rd, Ray ray, float tMin, float tMax_, bool anyHit, int quality,
+                out float tHit, out vec3 nHit, out uint matHit) {
+    
+    float chunkSize = float(ubo.chunkParams.y);
+
+    int maxSteps = (quality == 0) ? 48 : ((quality == 1) ? 64 : ubo.chunkParams.z);
+    
+    vec3 startPos = ro + rd * tMin;
+    ivec3 cell = ivec3(floor(startPos / chunkSize));
+    
+    vec3 cellMin = vec3(cell) * chunkSize;
+    vec3 boundary = cellMin + mix(vec3(0.0), vec3(chunkSize), greaterThan(ray.step, ivec3(0)));
+    vec3 tMaxC = (boundary - ro) * ray.invDir;
+    vec3 tDeltaC = chunkSize * abs(ray.invDir);
+    
+    float tCur = tMin;
+    
+    for (int iter = 0; iter < maxSteps; ++iter) {
+        if (tCur >= tMax_) break;
+        
+        int ci = findChunkIndexHash(cell);
+        if (ci >= 0) {
+            ChunkInfo ch = chunks[ci];
+            if (ch.coord_bricksPerAxis.w > 0) {
+                uvec2 chunkOcc = uvec2(ch.occBase_superCellBase_chunkOccLo_chunkOccHi.z,
+                                       ch.occBase_superCellBase_chunkOccLo_chunkOccHi.w);
+                if ((chunkOcc.x | chunkOcc.y) != 0u) {
+                    vec3 chunkOrigin = vec3(cell) * chunkSize;
+                    float tNext = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
+                    float segEnd = min(tNext, tMax_);
+                    
+                    if (segEnd > tCur) {
+                        float th; vec3 nh; uint mh;
+                        if (traceChunk(ro, rd, ray, ch, chunkOrigin, tCur, segEnd, anyHit, quality, th, nh, mh)) {
+                            tHit = th;
+                            nHit = nh;
+                            matHit = mh;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        
+        // DDA step
+        float tNext = min(tMaxC.x, min(tMaxC.y, tMaxC.z));
+        bvec3 m = lessThanEqual(tMaxC, vec3(tNext + 1e-6));
+        cell += ivec3(m) * ray.step;
+        tMaxC += vec3(m) * tDeltaC;
+        tCur = tNext;
+    }
+    return false;
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(outImage);
+    if (any(greaterThanEqual(pix, sz))) return;
+    
+    // Get quality level (0=low, 1=med, 2=high)
+    int quality = clamp(ubo.hashParams.z, 0, 2);
+    
+    vec2 uv = (vec2(pix) + 0.5) / vec2(sz);
+    vec2 ndc = uv * 2.0 - 1.0;
+    
+    vec4 wFar = ubo.invViewProj * vec4(ndc, 1.0, 1.0);
+    vec3 pFar = wFar.xyz / wFar.w;
+    
+    vec3 ro = ubo.camPos;
+    vec3 rd = normalize(pFar - ro);
+    
+    Ray ray = setupRay(rd);
+    float maxDist = ubo.traceParams.x;
+    
+    // Reduce max trace distance on low quality
+    if (quality == 0) maxDist = min(maxDist, 500.0);
+    else if (quality == 1) maxDist = min(maxDist, 700.0);
+    
+    float t; vec3 n; uint m;
+    vec3 col;
+    vec3 gN = vec3(0.0);
+    float gT = 0.0;
+    
+    if (traceWorld(ro, rd, ray, 0.0, maxDist, false, quality, t, n, m)) {
+        gN = n;
+        gT = t;
+        
+        vec3 lightDir = normalize(ubo.lightDir);
+        float ndl = max(dot(n, lightDir), 0.0);
+        
+        vec3 hitPos = ro + rd * t;
+        ivec3 voxelPos = ivec3(floor(hitPos - rd * 0.01));
+        
+        vec3 baseCol = matColor(m);
+        vec3 albedo = applyVoxelColorVariation(m, voxelPos, baseCol);
+        
+        float shadow = 1.0;
+        
+        // Low: 150, Med: 300, High: from traceParams.w or 1000
+        float shadowDist = (quality == 0) ? 200.0 : ((quality == 1) ? 300.0 : max(ubo.traceParams.w, 500.0));
+        
+        // Only trace shadows if light is visible
+        if (ndl > 0.01) {
+            Ray lightRay;
+            lightRay.invDir = ubo.lightInvDir;
+            lightRay.step = ubo.lightStep;
+            
+            float shadowBias = max(0.5, t * 0.001);
+            vec3 shadowRo = hitPos + n * shadowBias + lightDir * 0.3;
+            
+            float sT; vec3 sN; uint sM;
+            if (traceWorld(shadowRo, lightDir, lightRay, 0.1, shadowDist, true, quality, sT, sN, sM)) {
+                shadow = 0.0;
+            }
+        }
+        
+        vec3 amb = vec3(0.175, 0.175, 0.25);
+        vec3 sun = vec3(1.0, 0.9, 0.5);
+        col = albedo * (amb + sun * ndl * shadow);
+    } else {
+        col = vec3(0.55, 0.70, 0.95);
+    }
+    
+    imageStore(gbufImage, pix, vec4(gN, gT));
+    imageStore(outImage, pix, vec4(col, 1.0));
+}

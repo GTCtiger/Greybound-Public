@@ -1,0 +1,153 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8)   uniform readonly  image2D inColor;
+layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D gbufImage;
+layout(set = 0, binding = 2, r16f)   uniform writeonly image2D aoAImage;
+
+layout(std140, set = 0, binding = 5) uniform UBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec3 camPos; float _pad0;
+    ivec4 chunkParams;
+    vec4  traceParams;   // z = ssaoStrength, w = ssaoRadius
+    ivec4 hashParams;    // z = qualityLevel
+    vec3 lightDir; float _pad1;
+    vec3 lightInvDir; float _pad2;
+    ivec3 lightStep; int _pad3;
+    vec3 lightTDelta; float _pad4;
+} ubo;
+
+// OPTIMIZATION: Reduced sample count - quality-adaptive
+// Quality 0: 4 samples, Quality 1: 6 samples, Quality 2: 8 samples
+const vec3 KERNEL_LOW[4] = vec3[](
+    vec3( 0.05,  0.08,  0.06),
+    vec3(-0.12,  0.04,  0.09),
+    vec3( 0.06, -0.14,  0.07),
+    vec3( 0.11,  0.12,  0.14)
+);
+
+const vec3 KERNEL_MED[6] = vec3[](
+    vec3( 0.038,  0.062,  0.045),
+    vec3(-0.089,  0.032,  0.068),
+    vec3( 0.045, -0.112,  0.052),
+    vec3( 0.135,  0.068,  0.098),
+    vec3(-0.058, -0.158,  0.042),
+    vec3( 0.092,  0.185,  0.115)
+);
+
+const vec3 KERNEL_HIGH[8] = vec3[](
+    vec3( 0.030,  0.050,  0.035),
+    vec3(-0.070,  0.025,  0.055),
+    vec3( 0.035, -0.090,  0.042),
+    vec3( 0.110,  0.055,  0.080),
+    vec3(-0.045, -0.130,  0.035),
+    vec3( 0.075,  0.150,  0.095),
+    vec3(-0.095,  0.085,  0.065),
+    vec3( 0.055, -0.070,  0.120)
+);
+
+uint fastHash(uvec2 p) {
+    uint h = p.x * 0x9e3779b1u ^ p.y * 0x85ebca6bu;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+    return h;
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz  = imageSize(aoAImage);
+    
+    if (any(greaterThanEqual(pix, sz))) return;
+
+    vec4 g = imageLoad(gbufImage, pix);
+    float depth = g.w;
+
+    // Early exit for sky
+    if (depth <= 0.0) {
+        imageStore(aoAImage, pix, vec4(1.0));
+        return;
+    }
+    
+    vec3 N = normalize(g.xyz);
+    if (dot(N, N) < 0.5) {
+        imageStore(aoAImage, pix, vec4(1.0));
+        return;
+    }
+
+    float strength = clamp(ubo.traceParams.z, 0.0, 2.0);
+    float radius = max(0.01, ubo.traceParams.w);
+    int quality = clamp(ubo.hashParams.z, 0, 2);
+
+    // Early exit if SSAO disabled
+    if (strength < 0.01) {
+        imageStore(aoAImage, pix, vec4(1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(pix) + 0.5) / vec2(sz);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 wFar = ubo.invViewProj * vec4(ndc, 1.0, 1.0);
+    vec3 rd = normalize(wFar.xyz / wFar.w - ubo.camPos);
+    vec3 P = ubo.camPos + rd * depth;
+
+    // Build TBN
+    vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, N));
+    vec3 B = cross(N, T);
+
+    // Random rotation
+    uint h = fastHash(uvec2(pix));
+    float ang = float(h) * (6.28318530718 / 4294967295.0);
+    vec2 rot = vec2(cos(ang), sin(ang));
+
+    float bias = 0.025 * radius;
+    float occlusion = 0.0;
+    float validSamples = 0.0;
+
+    // Quality-adaptive sample loop
+    int sampleCount = (quality == 0) ? 4 : ((quality == 1) ? 6 : 8);
+    
+    for (int i = 0; i < sampleCount; ++i) {
+        vec3 k;
+        if (quality == 0) k = KERNEL_LOW[i];
+        else if (quality == 1) k = KERNEL_MED[i];
+        else k = KERNEL_HIGH[i];
+        
+        // Rotate sample
+        vec3 kR = vec3(k.x * rot.x - k.y * rot.y,
+                       k.x * rot.y + k.y * rot.x,
+                       k.z);
+
+        vec3 sampDir = T * kR.x + B * kR.y + N * kR.z;
+        vec3 sampPos = P + sampDir * radius;
+
+        // Project to screen
+        vec4 clip = ubo.viewProj * vec4(sampPos, 1.0);
+        if (clip.w <= 0.0) continue;
+
+        vec2 sNdc = clip.xy / clip.w;
+        vec2 sUv = sNdc * 0.5 + 0.5;
+        
+        if (any(lessThan(sUv, vec2(0.0))) || any(greaterThan(sUv, vec2(1.0)))) continue;
+
+        ivec2 spix = clamp(ivec2(sUv * vec2(sz)), ivec2(0), sz - ivec2(1));
+
+        float neighborDepth = imageLoad(gbufImage, spix).w;
+        if (neighborDepth <= 0.0) continue;
+
+        float sampleDist = length(sampPos - ubo.camPos);
+        float occ = neighborDepth < (sampleDist - bias) ? 1.0 : 0.0;
+
+        // Range falloff
+        float range = radius / (abs(sampleDist - neighborDepth) + 0.001);
+        range = min(range * range, 1.0);
+
+        occlusion += occ * range;
+        validSamples += 1.0;
+    }
+
+    float ao = validSamples > 0.0 ? 1.0 - (occlusion / validSamples) : 1.0;
+    float aoMul = mix(1.0, clamp(ao, 0.0, 1.0), strength);
+
+    imageStore(aoAImage, pix, vec4(aoMul));
+}

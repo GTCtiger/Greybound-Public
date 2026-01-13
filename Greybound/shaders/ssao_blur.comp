@@ -1,0 +1,75 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D gbufImage;
+layout(set = 0, binding = 2, r16f)   uniform image2D aoA;
+layout(set = 0, binding = 3, r16f)   uniform image2D aoB;
+
+layout(set = 0, binding = 5) uniform UBO {
+    mat4 invViewProj;
+    vec3 camPos; float _pad0;
+    ivec3 chunkDims; int _pad1;
+    ivec3 worldDims; int _pad2;
+    vec4 traceParams;   // .x maxDist (primary), .y maxDist (shadow) etc
+    vec4 lightInvDir;   // xyz
+    ivec4 lightStep;    // xyz
+    vec4 lightTDelta;   // xyz
+} ubo;
+
+layout(push_constant) uniform PushConstants {
+    ivec4 dirRadius; // xy = blur direction (1,0) or (0,1), z=radius, w=pass(0 writes aoB, 1 writes aoA)
+} pc;
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(gbufImage);
+    if (pix.x < 0 || pix.y < 0 || pix.x >= dims.x || pix.y >= dims.y) return;
+
+    bool pass0 = (pc.dirRadius.w == 0); // pass0: read aoA, write aoB. pass1: read aoB, write aoA.
+
+    vec4 g0 = imageLoad(gbufImage, pix);
+    vec3 n0 = normalize(g0.xyz);
+    float d0 = g0.w;
+
+    // Sky pixels: just ping-pong source buffer.
+    if (!(d0 > 0.0) || dot(n0, n0) < 1e-6) {
+        float v = pass0 ? imageLoad(aoA, pix).r : imageLoad(aoB, pix).r;
+        if (pass0) imageStore(aoB, pix, vec4(v, 0.0, 0.0, 1.0));
+        else       imageStore(aoA, pix, vec4(v, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    ivec2 dir = pc.dirRadius.xy;
+    int R = pc.dirRadius.z;
+
+    float sumA = 0.0;
+    float sumW = 0.0;
+
+    for (int i = -R; i <= R; ++i) {
+        ivec2 p = pix + dir * i;
+        if (p.x < 0 || p.y < 0 || p.x >= dims.x || p.y >= dims.y) continue;
+
+        vec4 g1 = imageLoad(gbufImage, p);
+        vec3 n1 = normalize(g1.xyz);
+        float d1 = g1.w;
+
+        // If either sample is sky, ignore tap.
+        if (!(d1 > 0.0) || dot(n1, n1) < 1e-6) continue;
+
+        float ao = pass0 ? imageLoad(aoA, p).r : imageLoad(aoB, p).r;
+
+        float wSpatial = 1.0 / (1.0 + float(i*i));
+        float wNormal  = max(0.0, dot(n0, n1));
+        float wDepth   = 1.0 / (1.0 + abs(d0 - d1) * 0.25);
+
+        float w = wSpatial * wNormal * wDepth;
+        sumA += ao * w;
+        sumW += w;
+    }
+
+    float fallback = pass0 ? imageLoad(aoA, pix).r : imageLoad(aoB, pix).r;
+    float outAO = (sumW > 0.0) ? (sumA / sumW) : fallback;
+
+    if (pass0) imageStore(aoB, pix, vec4(outAO, 0.0, 0.0, 1.0));
+    else       imageStore(aoA, pix, vec4(outAO, 0.0, 0.0, 1.0));
+}
