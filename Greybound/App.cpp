@@ -74,7 +74,7 @@ private:
     std::array<VkSemaphore, FRAMES_IN_FLIGHT> renderFinish{};
     std::array<VkSemaphore, FRAMES_IN_FLIGHT> transferComplete{};  // signals when transfer done
     std::array<VkFence, FRAMES_IN_FLIGHT> inFlight{};
-    std::array<VkFence, FRAMES_IN_FLIGHT> transferFence{};  // fence for transfer completion
+    std::array<VkFence, FRAMES_IN_FLIGHT> transferFence{};  // transfer completion
 
     VkDescriptorSetLayout computeSetLayout{};
     VkDescriptorSetLayout gfxSetLayout{};
@@ -98,7 +98,6 @@ private:
     Image rtColor{}, rtFinal{}, gbuf{}, aoA{}, aoB{};
     VkSampler rtSampler{};
 
-    // Tileable 3D Perlin noise texture for fast procedural color variation
     Image perlinTex{};
     VkSampler perlinSampler{};
     VkImageLayout rtColorLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -110,7 +109,7 @@ private:
     // Brickmap GPU buffers
     Buffer brickPtrBuf{};
     Buffer brickDataBuf{};
-    Buffer brickOccBuf{};      // Brick occupancy masks (64-bit per brick)
+    Buffer brickOccBuf{};      // Brick occupancy masks
     Buffer superCellBuf{};
     Buffer chunkBuf{};
     Buffer chunkHashBuf{};
@@ -119,7 +118,6 @@ private:
 
     VkDeviceSize uboStride = 0;
 
-    // Upload staging (double-buffered for async)
     Buffer uploadStaging{};
     void* uploadStagingMapped = nullptr;
     VkDeviceSize uploadStagingCapacity = 256ull * 1024ull * 1024ull;
@@ -136,7 +134,7 @@ private:
     std::vector<VkBufferCopy> copyToChunk;
     std::vector<VkBufferCopy> copyToHash;
 
-    // Pending transfers from previous frame (for async)
+    // Pending transfers from previous frame
     bool hasPendingTransfer[FRAMES_IN_FLIGHT] = {false, false, false};
     bool frameHadTransfers[FRAMES_IN_FLIGHT] = { false, false, false };
 
@@ -204,7 +202,7 @@ private:
 
     std::unordered_map<glm::ivec3, GrassChunkInfo, IVec3Hash> grassChunks;
     float grassWindRadiusVox = 96.0f;     // only update grass within this distance from the camera
-    int maxGrassBricksPerFrame = 64;      // hard cap on dynamic brick updates per frame
+    int maxGrassBricksPerFrame = 64;      // hard cap on brick updates per frame
     int grassWindUpdateStride = 2;        // update every N frames
     int grassWindFrameCounter = 0;
 
@@ -225,7 +223,6 @@ private:
     AdaptiveQualityManager adaptiveQuality;
     bool isIntegrated = false;
 
-    // Frame timing for adaptive quality
     double lastFrameTime = 0.0;
     double frameTimeAccum = 0.0;
     int frameTimeCount = 0;
@@ -1408,7 +1405,7 @@ private:
             bi.lastUploaded = bi.base;
             bi.baseY.fill(-1);
 
-            // Per-column baseY in this brick (lowest tall-grass voxel for a given xz column)
+            // Per-column baseY in this brick
             for (int z = 0; z < 8; ++z) {
                 for (int x = 0; x < 8; ++x) {
                     for (int y = 0; y < 8; ++y) {
@@ -1428,11 +1425,10 @@ private:
     }
 
     void updateGrassWindNearCamera() {
-        // only update every N frames.
+        // only update every N frames
         grassWindFrameCounter++;
         if (grassWindUpdateStride > 1 && (grassWindFrameCounter % grassWindUpdateStride) != 0) return;
 
-        // Time in seconds (match UBO time)
         auto now = std::chrono::steady_clock::now();
         float t = std::chrono::duration<float>(now - t0).count();
 
@@ -1468,7 +1464,7 @@ private:
 
                 std::array<uint8_t, BRICK_VOXELS> out = bi.base;
 
-                // Clear existing tall-grass voxels, then re-place with sway.
+                // Clear existing and replace with the deformed grass bricks
                 for (int i = 0; i < BRICK_VOXELS; ++i) {
                     if (out[i] == MAT_TALL_GRASS) out[i] = MAT_AIR;
                 }
@@ -1484,7 +1480,6 @@ private:
                             int rel = y - (int)baseY;
                             float relN = (rel <= 0) ? 0.0f : std::min(1.0f, rel / 5.0f);
 
-                            // Deterministic phase from world position
                             int wx = brickWorldOrigin.x + x;
                             int wz = brickWorldOrigin.z + z;
                             uint32_t ph = hashCoord(wx, 0, wz);
@@ -1502,7 +1497,7 @@ private:
                                 nz = z;
                             }
 
-                            // Don't overwrite terrain/solids; only place into air (or another grass voxel).
+                            // Don't overwrite
                             uint8_t baseTarget = brickAt(bi.base.data(), nx, y, nz);
                             if (baseTarget != MAT_AIR && baseTarget != MAT_TALL_GRASS) continue;
 
@@ -1511,10 +1506,9 @@ private:
                     }
                 }
 
-                // If unchanged, skip upload.
                 if (out == bi.lastUploaded) continue;
 
-                // Don't overflow the per-frame staging slot. If we're out of space, stop updating grass this frame.
+                // Don't overflow the staging
                 auto canStage = [&](VkDeviceSize bytes) {
                     VkDeviceSize aligned = (uploadOffset + (uploadAlign - 1)) & ~(uploadAlign - 1);
                     return (aligned + bytes) <= uploadSlotSize;

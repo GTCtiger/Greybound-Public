@@ -3,7 +3,7 @@
 #include "Brickmap.h"
 #include "Utils.h"
 
-// Pre-voxelized model asset, stored brick-wise in a compact binary format.
+// Pre-voxelized model asset
 struct VoxelModel {
     struct Brick {
         glm::u16vec3 b;       // brick coordinate in model space
@@ -19,10 +19,6 @@ struct VoxelModel {
 
     bool empty() const { return bricks.empty(); }
 
-    // Writes voxels into a chunk-local VoxelWorld.
-    // worldOff* are the world-space voxel coordinate of (0,0,0) in 'w'.
-    // placeWorld is the world-space voxel coordinate where 'pivot' should land.
-    // If overwrite==false, only writes into empty (mat==0) voxels.
     void stampInto(VoxelWorld& w,
                    int worldOffX, int worldOffY, int worldOffZ,
                    const glm::ivec3& placeWorld,
@@ -32,7 +28,7 @@ struct VoxelModel {
     void save(const std::string& path) const;
 };
 
-// Procedural placement rules for voxel models (deterministic from world seed).
+// Procedural placement rules for voxel models
 struct VoxelSpawnRule {
     int modelIndex = -1;
 
@@ -51,7 +47,7 @@ struct VoxelSpawnRule {
 
 class StructureSpawner {
 public:
-    // Load a .vxm and store it under a friendly name. Throws on failure.
+    // Load a .vxm. Throws on failure.
     int loadModel(const std::string& name, const std::string& vxmPath);
 
     int tryLoadModel(const std::string& name, const std::string& vxmPath) noexcept;
